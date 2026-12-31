@@ -116,14 +116,16 @@ impl HeaderDonor {
     pub fn typical() -> Vec<Self> {
         const LAYOUTS: [(u8, u8, u16); 5] = [(2, 1, 0), (1, 2, 0), (2, 2, 0), (1, 1, 0), (2, 1, 4)];
 
-        let donors = LAYOUTS.into_iter().filter_map(|(across, down, interval)| {
-            let header = typical_header(across << 4 | down, interval);
-            Some(Self {
-                origin: Origin::Typical,
-                ..Self::from_reference(&header)?.with_quantizers_scaled(0.5)
+        LAYOUTS
+            .into_iter()
+            .filter_map(|(across, down, interval)| {
+                let header = typical_header(across << 4 | down, interval);
+                Some(Self {
+                    origin: Origin::Typical,
+                    ..Self::from_reference(&header)?.with_quantizers_scaled(0.5)
+                })
             })
-        });
-        donors.collect()
+            .collect()
     }
 
     pub(crate) fn start_on_medium(&self) -> Option<ByteOffset> {
@@ -225,11 +227,14 @@ pub fn find_pieces<R: Read + Seek>(
     scratch: &mut Scratch,
     must_stop: &dyn Fn() -> bool,
 ) -> (Vec<Graft>, Cost) {
-    let min_mcus = donors.iter().map(|donor| {
-        let (mcu_width, mcu_height) = donor.mcu_size;
-        MIN_WIDTH.div_ceil(mcu_width) * MIN_HEIGHT.div_ceil(mcu_height)
-    });
-    if min_mcus.min().is_none_or(|min| orphan.run.mcus < min) {
+    let min_mcus = donors
+        .iter()
+        .map(|donor| {
+            let (mcu_width, mcu_height) = donor.mcu_size;
+            MIN_WIDTH.div_ceil(mcu_width) * MIN_HEIGHT.div_ceil(mcu_height)
+        })
+        .min();
+    if min_mcus.is_none_or(|min| orphan.run.mcus < min) {
         return (Vec::new(), Cost::default());
     }
     let mut search = DonorSearch {
@@ -313,14 +318,17 @@ impl<'a, R: Read + Seek> DonorSearch<'a, R> {
 
         let near_start = data.saturating_sub(MAX_TABLES_DISTANCE);
         let near = self.read_range(near_start..data + DATA_BYTES)?;
-        let headers = near.windows(2).enumerate().filter_map(|(at, pair)| {
-            if pair[0] != 0xFF || !jpeg::has_segment(pair[1]) {
-                return None;
-            }
-            let (len, width) = jpeg::measure_header(&near[at..], self.scratch)?;
-            Some((at..at + len, width))
-        });
-        let (segments, width) = headers.min_by_key(|(segments, _)| Reverse(segments.end))?;
+        let (segments, width) = near
+            .windows(2)
+            .enumerate()
+            .filter_map(|(at, pair)| {
+                if pair[0] != 0xFF || !jpeg::has_segment(pair[1]) {
+                    return None;
+                }
+                let (len, width) = jpeg::measure_header(&near[at..], self.scratch)?;
+                Some((at..at + len, width))
+            })
+            .min_by_key(|(segments, _)| Reverse(segments.end))?;
         let data_start = near_start + segments.end as u64;
         if data_start + MAX_SYNC_BYTES < data {
             return None;
@@ -447,19 +455,22 @@ impl<'a, R: Read + Seek> DonorSearch<'a, R> {
                 layouts.push((donor.mcu_size, mcus.samples));
             }
         }
-        let pictures = layouts.iter().filter_map(|(mcu_size, samples)| {
-            let max_mcus_per_row = to_usize(MAX_WIDTH / mcu_size.0);
-            let mcus_per_row = detect_mcus_per_row(samples, max_mcus_per_row)?;
-            let (mcus, evidence) = find_picture(samples, mcus_per_row);
-            Some((evidence, mcus_per_row, mcus))
-        });
-        let (_, mcus_per_row, mcus) =
-            pictures.max_by(|(one, ..), (other, ..)| one.total_cmp(other))?;
-        let distances = layouts.iter().map(|(mcu_size, samples)| {
-            let distance = row_distance(&samples[mcus.clone()], mcus_per_row);
-            (*mcu_size, distance)
-        });
-        let (mcu_size, _) = distances.min_by(|(_, one), (_, other)| one.total_cmp(other))?;
+        let (_, mcus_per_row, mcus) = layouts
+            .iter()
+            .filter_map(|(mcu_size, samples)| {
+                let max_mcus_per_row = to_usize(MAX_WIDTH / mcu_size.0);
+                let mcus_per_row = detect_mcus_per_row(samples, max_mcus_per_row)?;
+                let (mcus, evidence) = find_picture(samples, mcus_per_row);
+                Some((evidence, mcus_per_row, mcus))
+            })
+            .max_by(|(one, ..), (other, ..)| one.total_cmp(other))?;
+        let (mcu_size, _) = layouts
+            .iter()
+            .map(|(mcu_size, samples)| {
+                let distance = row_distance(&samples[mcus.clone()], mcus_per_row);
+                (*mcu_size, distance)
+            })
+            .min_by(|(_, one), (_, other)| one.total_cmp(other))?;
         Some(DetectedPicture {
             mcu_size,
             mcus_per_row,
@@ -538,15 +549,17 @@ impl<'a, R: Read + Seek> DonorSearch<'a, R> {
             }
         }
         let count = sure_mcus.clamp(EDGE_WINDOW_MCUS, MAX_SAMPLES);
-        let fits = tried.into_iter().filter_map(|donor| {
-            let header = donor.header(self.scratch)?;
-            let mcus = tail.decode_last(count, &header.without_limits(), self.scratch)?;
-            let mismatch = row_mismatch(&mcus.samples, picture.mcus_per_row);
-            let range_used = header.dynamic_range_used(&mcus.dc_ranges);
-            let is_plausible = PLAUSIBLE_DYNAMIC_RANGE.contains(&range_used);
-            Some((mismatch, is_plausible, donor, header))
-        });
-        let mut fits: Vec<(f32, bool, &HeaderDonor, JpegHeader)> = fits.collect();
+        let mut fits: Vec<(f32, bool, &HeaderDonor, JpegHeader)> = tried
+            .into_iter()
+            .filter_map(|donor| {
+                let header = donor.header(self.scratch)?;
+                let mcus = tail.decode_last(count, &header.without_limits(), self.scratch)?;
+                let mismatch = row_mismatch(&mcus.samples, picture.mcus_per_row);
+                let range_used = header.dynamic_range_used(&mcus.dc_ranges);
+                let is_plausible = PLAUSIBLE_DYNAMIC_RANGE.contains(&range_used);
+                Some((mismatch, is_plausible, donor, header))
+            })
+            .collect();
         let least = fits
             .iter()
             .map(|(mismatch, ..)| *mismatch)
@@ -650,19 +663,24 @@ fn is_large_enough(width: u32, height: u32) -> bool {
 }
 
 fn row_distance(samples: &[McuSample], mcus_per_row: usize) -> f32 {
-    let distances = touching_mcus(samples, mcus_per_row).map(|(above, below)| {
-        let distance = above.edge_rows.bottom.brightness[0] - below.edge_rows.top.brightness[0];
-        (1.0 + distance * distance / EDGE_SCALE_SQUARED).ln()
-    });
-    distances.sum()
+    touching_mcus(samples, mcus_per_row)
+        .map(|(above, below)| {
+            let distance = above.edge_rows.bottom.brightness[0] - below.edge_rows.top.brightness[0];
+            (1.0 + distance * distance / EDGE_SCALE_SQUARED).ln()
+        })
+        .sum()
 }
 
 fn row_mismatch(samples: &[McuSample], mcus_per_row: usize) -> f32 {
     let (mut edge_distance, mut level_distance) = (0.0_f32, 0.0_f32);
     for (above, below) in touching_mcus(samples, mcus_per_row) {
         let (bottom, top) = (above.edge_rows.bottom, below.edge_rows.top);
-        let halves = bottom.brightness.iter().zip(top.brightness);
-        edge_distance += halves.map(|(one, other)| (one - other).abs()).sum::<f32>();
+        edge_distance += bottom
+            .brightness
+            .iter()
+            .zip(top.brightness)
+            .map(|(one, other)| (one - other).abs())
+            .sum::<f32>();
         level_distance += 2.0 * (above.level[0] - below.level[0]).abs();
     }
     edge_distance / level_distance.max(1.0)

@@ -156,19 +156,24 @@ impl Composer<'_> {
         let mcus_per_row = self.header.mcus_per_row();
         let (_, mcu_height) = self.header.mcu_size();
         let (_, height) = self.header.dimensions();
-        let missing_rows = self.missing.iter().map(|mcus| {
-            let first = mcus.start / mcus_per_row * mcu_height;
-            let end = mcus.end.div_ceil(mcus_per_row).saturating_mul(mcu_height);
-            [first, end.min(height)]
-        });
+        let missing_rows = self
+            .missing
+            .iter()
+            .map(|mcus| {
+                let first = mcus.start / mcus_per_row * mcu_height;
+                let end = mcus.end.div_ceil(mcus_per_row).saturating_mul(mcu_height);
+                [first, end.min(height)]
+            })
+            .collect();
         let missing_mcus = self
             .missing
             .iter()
-            .map(|mcus| to_usize(mcus.start)..to_usize(mcus.end));
+            .map(|mcus| to_usize(mcus.start)..to_usize(mcus.end))
+            .collect();
         Some(Composed {
-            missing_rows: missing_rows.collect(),
+            missing_rows,
             first_part_len,
-            missing_mcus: missing_mcus.collect(),
+            missing_mcus,
             bytes: self.file.finish(),
         })
     }
@@ -735,8 +740,9 @@ fn cluster_ends<'t>(
         .map(|offset| {
             let decoded = offset.saturating_sub(tail.sync_offset);
             (offset, tail.mcus.count_behind(decoded))
-        });
-    Some(ends.take_while(|(_, mcus_behind)| *mcus_behind > 0))
+        })
+        .take_while(|(_, mcus_behind)| *mcus_behind > 0);
+    Some(ends)
 }
 
 pub(super) fn start_of_picture_with(

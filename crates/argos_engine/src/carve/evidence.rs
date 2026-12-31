@@ -216,8 +216,10 @@ impl<'a> Predictor<'a> {
 
     pub(super) fn prediction_map(&self) -> Option<PredictionMap> {
         let (overlay, _) = self.overlay.as_ref()?;
-        let predictions = (0..overlay.levels.len()).map(|at| self.thumbnail_at(at));
-        predictions.collect::<Option<_>>().map(PredictionMap)
+        (0..overlay.levels.len())
+            .map(|at| self.thumbnail_at(at))
+            .collect::<Option<_>>()
+            .map(PredictionMap)
     }
 
     pub(super) fn match_from_end(
@@ -729,8 +731,9 @@ impl SeamModel {
         let mut log_ratio = 0.0;
         for (mcu, above) in window.iter().zip(&samples[at - mcus_per_row..]) {
             let brightness = mcu.level[0];
-            let halves = mcu.edge_rows.top.brightness.iter();
-            for (half, above) in halves.zip(above.edge_rows.bottom.brightness) {
+            let top = mcu.edge_rows.top.brightness;
+            let bottom_above = above.edge_rows.bottom.brightness;
+            for (half, above) in top.iter().zip(bottom_above) {
                 log_ratio += self.add_half(half - brightness, above - brightness);
             }
         }
@@ -741,8 +744,11 @@ impl SeamModel {
         const HALF_WEIGHT: f32 = 0.5;
 
         let brightness = window.level[0];
-        let halves = window.top_row.brightness.iter().zip(above.brightness);
-        let log_ratio: f32 = halves
+        let log_ratio: f32 = window
+            .top_row
+            .brightness
+            .iter()
+            .zip(above.brightness)
             .map(|(half, above)| self.add_half(half - brightness, above + shift - brightness))
             .sum();
         (log_ratio * HALF_WEIGHT).clamp(-MAX_SHAPE_LOG_RATIO, MAX_SHAPE_LOG_RATIO)
@@ -1216,8 +1222,11 @@ impl ToneLine {
     }
 
     fn median_error(&self, pairs: &[(f32, f32)]) -> f32 {
-        let errors = pairs.iter().map(|(shown, real)| self.error(*shown, *real));
-        median(&mut errors.collect::<Vec<f32>>())
+        let mut errors: Vec<f32> = pairs
+            .iter()
+            .map(|(shown, real)| self.error(*shown, *real))
+            .collect();
+        median(&mut errors)
     }
 }
 

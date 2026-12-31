@@ -233,10 +233,10 @@ pub fn perceptual_hash(image: &PixelImage) -> Option<u64> {
         return None;
     }
     let median = sorted[sorted.len() / 2];
-    let bits = means.iter().enumerate();
-    Some(bits.fold(0, |hash, (bit, mean)| {
+    let hash = means.iter().enumerate().fold(0, |hash, (bit, mean)| {
         hash | u64::from(*mean > median) << bit
-    }))
+    });
+    Some(hash)
 }
 
 #[must_use]

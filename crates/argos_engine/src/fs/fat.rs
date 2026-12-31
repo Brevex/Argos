@@ -281,8 +281,10 @@ pub fn layout_clues<R: Read + Seek>(
     let mut files: Vec<(FsKind, FileEntry)> = fat_files(entries)
         .map(|file| (FsKind::Fat32, file))
         .collect();
-    let sets = exfat_entry_sets(entries).filter_map(FileEntry::from_exfat);
-    files.extend(sets.map(|file| (FsKind::ExFat, file)));
+    let sets = exfat_entry_sets(entries)
+        .filter_map(FileEntry::from_exfat)
+        .map(|file| (FsKind::ExFat, file));
+    files.extend(sets);
     clues.extend(files.iter().filter_map(|(kind, file)| {
         let has_content = !file.is_folder && file.size > 0 && file.written_len == file.size;
         let may_be_half = *kind == FsKind::Fat32 && file.is_deleted;
@@ -490,8 +492,9 @@ impl Fat {
             media_link.is_some_and(|link| link | 0xF000_0000 >= 0xFFFF_FFF0)
                 && state_link.is_some_and(|link| link | 0xFC00_0000 == u32::MAX)
         };
-        let mut offsets = self.table_offsets().into_iter();
-        offsets.any(|at| read_exact_at(src, at, 8).is_some_and(begins_table))
+        self.table_offsets()
+            .into_iter()
+            .any(|at| read_exact_at(src, at, 8).is_some_and(begins_table))
     }
 }
 
@@ -577,21 +580,29 @@ fn find_table_starts<R: Read + Seek>(src: &mut R, bytes: Range<u64>) -> HashMap<
 
 fn table_start_in(at: u64, sector: &[u8; SECTOR]) -> Option<(u64, usize)> {
     let link_ends = (at..).step_by(size_of::<u32>()).skip(1);
-    let links = sector.as_chunks().0.iter().zip(link_ends);
-    let starts = links.map(|(link, end)| {
-        let next = u64::from(u32::from_le_bytes(*link) & FAT32_LINK_MASK);
-        let start = end.checked_sub(next * LINK32_BYTES)?;
-        (next > FIRST_CLUSTER && start.is_multiple_of(SECTOR as u64)).then_some(start)
-    });
-    let mut pairs = starts.clone().zip(starts.clone().skip(1));
-    let table = pairs.find_map(|(one, other)| one.filter(|_| one == other))?;
+    let starts = sector
+        .as_chunks()
+        .0
+        .iter()
+        .zip(link_ends)
+        .map(|(link, end)| {
+            let next = u64::from(u32::from_le_bytes(*link) & FAT32_LINK_MASK);
+            let start = end.checked_sub(next * LINK32_BYTES)?;
+            (next > FIRST_CLUSTER && start.is_multiple_of(SECTOR as u64)).then_some(start)
+        });
+    let table = starts
+        .clone()
+        .zip(starts.clone().skip(1))
+        .find_map(|(one, other)| one.filter(|_| one == other))?;
     let links = starts.filter(|start| *start == Some(table)).count();
     Some((table, links))
 }
 
 fn cluster_count_by_bitmap(entries: &[RawEntry]) -> Option<u64> {
-    let mut used = entries.iter().take_while(|entry| entry[0] != 0);
-    let bitmap = used.find(|entry| entry[0] == EXFAT_BITMAP_ENTRY)?;
+    let bitmap = entries
+        .iter()
+        .take_while(|entry| entry[0] != 0)
+        .find(|entry| entry[0] == EXFAT_BITMAP_ENTRY)?;
     let first = u64::from(u32_le(bitmap, 20)?);
     let is_one = first >= FIRST_CLUSTER && bitmap[2..20].iter().all(|byte| *byte == 0);
     let bytes = u64_le(bitmap, 24).filter(|bytes| is_one && *bytes > 0)?;
@@ -609,23 +620,25 @@ fn cluster_sizes(kind: FsKind) -> impl Iterator<Item = u64> {
 
 fn fat_folder_sectors(entries: &[RawEntry]) -> impl Iterator<Item = (usize, &[RawEntry])> {
     let (sectors, _) = entries.as_chunks::<ENTRIES_PER_SECTOR>();
-    let sectors = sectors.iter().enumerate();
     sectors
+        .iter()
+        .enumerate()
         .filter(|(_, sector)| holds_entries(FsKind::Fat32, *sector))
         .map(|(index, sector)| (index * ENTRIES_PER_SECTOR, sector.as_slice()))
 }
 
 fn fat_folder_clues(start: u64, entries: &[RawEntry]) -> Vec<LayoutClue> {
-    let clues = fat_folder_sectors(entries).filter_map(|(before, sector)| {
-        let at = start + size_of_val(&entries[..before]) as u64;
-        Some(LayoutClue {
-            kind: FsKind::Fat32,
-            cluster: own_cluster(&sector[0])?,
-            folder: ByteOffset::new(at),
-            size: None,
+    fat_folder_sectors(entries)
+        .filter_map(|(before, sector)| {
+            let at = start + size_of_val(&entries[..before]) as u64;
+            Some(LayoutClue {
+                kind: FsKind::Fat32,
+                cluster: own_cluster(&sector[0])?,
+                folder: ByteOffset::new(at),
+                size: None,
+            })
         })
-    });
-    clues.collect()
+        .collect()
 }
 
 fn fat_files(entries: &[RawEntry]) -> impl Iterator<Item = FileEntry> {
@@ -734,9 +747,12 @@ impl Fat {
                 .collect();
             for (index, at) in (start..start + piece_len).step_by(unit).enumerate() {
                 let first = self.cluster_of_link(at);
-                let last_copy_first = copies.iter().rev();
-                let mut sectors = last_copy_first.filter_map(|copy| copy.chunks(unit).nth(index));
-                if let Some(links) = sectors.find(|links| self.is_table_sector(first, links)) {
+                let links = copies
+                    .iter()
+                    .rev()
+                    .filter_map(|copy| copy.chunks(unit).nth(index))
+                    .find(|links| self.is_table_sector(first, links));
+                if let Some(links) = links {
                     table.extend_from(first, self.decode_links(links));
                 }
             }
@@ -898,8 +914,9 @@ impl Fat {
     }
 
     fn find_bitmap(&self, entries: &[RawEntry]) -> Option<FileEntry> {
-        let mut entries = entries.iter();
-        let bitmap = entries.find(|entry| entry[0] == EXFAT_BITMAP_ENTRY)?;
+        let bitmap = entries
+            .iter()
+            .find(|entry| entry[0] == EXFAT_BITMAP_ENTRY)?;
         let first = u64::from(u32_le(bitmap, 20)?);
         let len = u64_le(bitmap, 24)?.min(self.cluster_count.div_ceil(8));
         Some(FileEntry::unnamed(first, len))
@@ -933,8 +950,11 @@ impl Fat {
     ) -> Vec<RawEntry> {
         let stated = folder.is_contiguous.then_some(folder.written_len);
         let size = stated.unwrap_or(u64::MAX).min(MAX_FOLDER_BYTES);
-        let runs = table.chain(folder, folder.first, size.div_ceil(self.cluster_bytes));
-        let clusters = iter::once(folder.first).chain(runs.flatten().skip(1));
+        let runs = table
+            .chain(folder, folder.first, size.div_ceil(self.cluster_bytes))
+            .flatten()
+            .skip(1);
+        let clusters = iter::once(folder.first).chain(runs);
 
         let mut entries = Vec::new();
         for cluster in clusters {
@@ -955,12 +975,15 @@ impl Fat {
                 .filter_map(FileEntry::from_exfat)
                 .collect();
         }
-        let listed = entries.iter().enumerate().filter_map(|(index, entry)| {
-            let listed = FileEntry::from_fat(&entries[..index], entry)?;
-            let first = self.cluster_number(listed.first);
-            Some(FileEntry { first, ..listed })
-        });
-        listed.collect()
+        entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let listed = FileEntry::from_fat(&entries[..index], entry)?;
+                let first = self.cluster_number(listed.first);
+                Some(FileEntry { first, ..listed })
+            })
+            .collect()
     }
 
     fn mark_in_use<R: Read + Seek>(&self, src: &mut R, listing: &mut Listing) {
@@ -1138,16 +1161,18 @@ impl Fat {
         if self.kind != FsKind::Fat32 {
             return BTreeSet::new();
         }
-        let clusters = images.iter().filter_map(|at| {
-            let skip = at.get().checked_sub(self.data_start)?;
-            let cluster = skip / self.cluster_bytes + FIRST_CLUSTER;
-            let can_begin = skip.is_multiple_of(self.cluster_bytes)
-                && cluster >= LOW_HALF_VALUES
-                && self.cluster_numbers().contains(&cluster)
-                && !used.contains(cluster);
-            can_begin.then_some((cluster % LOW_HALF_VALUES, cluster))
-        });
-        clusters.collect()
+        images
+            .iter()
+            .filter_map(|at| {
+                let skip = at.get().checked_sub(self.data_start)?;
+                let cluster = skip / self.cluster_bytes + FIRST_CLUSTER;
+                let can_begin = skip.is_multiple_of(self.cluster_bytes)
+                    && cluster >= LOW_HALF_VALUES
+                    && self.cluster_numbers().contains(&cluster)
+                    && !used.contains(cluster);
+                can_begin.then_some((cluster % LOW_HALF_VALUES, cluster))
+            })
+            .collect()
     }
 
     fn locate_content(
@@ -1223,8 +1248,10 @@ impl Fat {
         table: &AllocationTable,
     ) -> Vec<Range<u64>> {
         let needed = file.written_len.div_ceil(self.cluster_bytes);
-        let runs = table.chain(file, first, needed);
-        runs.take(MAX_EXTENTS_PER_FILE).collect()
+        table
+            .chain(file, first, needed)
+            .take(MAX_EXTENTS_PER_FILE)
+            .collect()
     }
 
     fn recorded_content(&self, file: &FileEntry, recorded: &[Range<u64>]) -> ExtentBuilder {
@@ -1237,8 +1264,11 @@ impl Fat {
 
     fn clusters_behind(&self, recorded: &[Range<u64>], first: u64) -> Range<u64> {
         let next = recorded.last().map_or(first, |run| run.end);
-        let own = recorded.iter().map(|run| run.start);
-        let end = own.filter(|&start| start >= next).min();
+        let end = recorded
+            .iter()
+            .map(|run| run.start)
+            .filter(|&start| start >= next)
+            .min();
         next..end.unwrap_or(self.cluster_numbers().end)
     }
 }
@@ -1547,12 +1577,14 @@ fn short_name(entry: &RawEntry) -> Option<String> {
         first => first,
     };
     let text = |part: &[u8], is_lower: bool| -> String {
-        let part = part.trim_ascii_end().iter().map(|&byte| match byte {
-            0x80.. => char::REPLACEMENT_CHARACTER,
-            _ if is_lower => char::from(byte.to_ascii_lowercase()),
-            _ => char::from(byte),
-        });
-        part.collect()
+        part.trim_ascii_end()
+            .iter()
+            .map(|&byte| match byte {
+                0x80.. => char::REPLACEMENT_CHARACTER,
+                _ if is_lower => char::from(byte.to_ascii_lowercase()),
+                _ => char::from(byte),
+            })
+            .collect()
     };
     let mut whole = text(&name[..8], entry[12] & 0x08 != 0);
     let extension = text(&name[8..], entry[12] & 0x10 != 0);
@@ -1658,8 +1690,8 @@ fn is_valid_set(entries: &[RawEntry]) -> bool {
     const CHECKSUM: Range<usize> = 2..4;
 
     let is_file = entries[0][0] | EXFAT_IN_USE_BIT == EXFAT_FILE_ENTRY;
-    let mut others = entries[1..].iter();
-    if !is_file || others.any(|entry| entry[0] & EXFAT_SECONDARY_BIT == 0) {
+    let is_secondary = |entry: &RawEntry| entry[0] & EXFAT_SECONDARY_BIT != 0;
+    if !is_file || !entries[1..].iter().all(is_secondary) {
         return false;
     }
     let mut sum = 0_u16;

@@ -457,8 +457,7 @@ impl SplitChunk {
 
         let mut bytes = ByteReader::new(src, start, area.end, &mut scratch.read_buffer);
         let mut parts = Vec::with_capacity(ends.len());
-        let nexts = ends.iter().skip(1).map(|end| end.at);
-        for next in nexts.chain([self.data_end]) {
+        for next in ends.iter().skip(1).map(|end| end.at).chain([self.data_end]) {
             let next = next.saturating_add_signed(distance);
             let mut part = crc32fast::Hasher::new();
             if !checksum_up_to(&mut bytes, next, &mut part, &mut scratch.payload)? {

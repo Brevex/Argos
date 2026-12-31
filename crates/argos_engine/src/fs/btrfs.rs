@@ -271,12 +271,17 @@ impl Btrfs {
     }
 
     fn end_of_last_chunk(&self) -> u64 {
-        let ends = self.chunks.iter().flat_map(|(chunk, _)| {
-            let copies = chunk.copies.iter();
-            let here = copies.filter(|copy| copy.device == self.device_id);
-            here.map(|copy| copy.offset.saturating_add(chunk.len))
-        });
-        ends.max().unwrap_or(0)
+        self.chunks
+            .iter()
+            .flat_map(|(chunk, _)| {
+                chunk
+                    .copies
+                    .iter()
+                    .filter(|copy| copy.device == self.device_id)
+                    .map(|copy| copy.offset.saturating_add(chunk.len))
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     fn find_root_trees<R: Read + Seek>(
@@ -889,8 +894,11 @@ impl ReachableBlocks {
     }
 
     fn is_current(&self, block: &VerifiedBlock<'_>) -> bool {
-        let owner = self.owners.get(&block.pointer).copied().flatten();
-        owner.is_some_and(|tree| tree == block.tree || !self.current_trees.contains(&block.tree))
+        self.owners
+            .get(&block.pointer)
+            .copied()
+            .flatten()
+            .is_some_and(|tree| tree == block.tree || !self.current_trees.contains(&block.tree))
     }
 }
 

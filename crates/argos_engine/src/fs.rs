@@ -192,13 +192,14 @@ fn listed_partitions<R: Read + Seek>(src: &mut R, medium_len: u64) -> Vec<ByteRa
 }
 
 pub fn primary_headers<R: Read + Seek>(src: &mut R, start: ByteOffset) -> Vec<VolumeHeader> {
-    let kinds = [FsKind::Ntfs, FsKind::Ext4, FsKind::Btrfs].into_iter();
-    let headers = kinds.filter_map(|kind| {
-        let at = start.checked_add(kind.header_offset())?;
-        let raw = read_zero_filled(src, at.get(), WINDOW_OVERLAP_BYTES as u64);
-        identify_header(&raw, at)
-    });
-    headers.collect()
+    [FsKind::Ntfs, FsKind::Ext4, FsKind::Btrfs]
+        .into_iter()
+        .filter_map(|kind| {
+            let at = start.checked_add(kind.header_offset())?;
+            let raw = read_zero_filled(src, at.get(), WINDOW_OVERLAP_BYTES as u64);
+            identify_header(&raw, at)
+        })
+        .collect()
 }
 
 struct MbrEntry {
@@ -223,14 +224,17 @@ fn mbr_entries(sector: &[u8]) -> Vec<MbrEntry> {
         return Vec::new();
     }
     let (entries, _) = sector.get(446..510).unwrap_or_default().as_chunks::<16>();
-    let entries = entries.iter().filter_map(|entry| {
-        Some(MbrEntry {
-            partition_type: entry[4],
-            first_sector: u32_le(entry, 8)?.into(),
-            sector_count: u32_le(entry, 12)?.into(),
+    entries
+        .iter()
+        .filter_map(|entry| {
+            Some(MbrEntry {
+                partition_type: entry[4],
+                first_sector: u32_le(entry, 8)?.into(),
+                sector_count: u32_le(entry, 12)?.into(),
+            })
         })
-    });
-    entries.filter(|entry| entry.partition_type != 0).collect()
+        .filter(|entry| entry.partition_type != 0)
+        .collect()
 }
 
 fn logical_partitions<R: Read + Seek>(src: &mut R, extended_start: u64) -> Vec<ByteRange> {
@@ -263,8 +267,11 @@ fn gpt_partitions<R: Read + Seek>(src: &mut R, at: u64, medium_len: u64) -> Opti
     if crc32fast::hash(&entries) != array.crc {
         return None;
     }
-    let entries = entries.chunks_exact(array.entry_bytes);
-    Some(entries.filter_map(gpt_partition).collect())
+    let entries = entries
+        .chunks_exact(array.entry_bytes)
+        .filter_map(gpt_partition)
+        .collect();
+    Some(entries)
 }
 
 struct GptEntryArray {
@@ -531,8 +538,10 @@ fn readable_chunks<R: Read + Seek>(
                 len.min(at.saturating_add(CHUNK_BYTES))
             };
             let step = usize::try_from(end - at).unwrap_or(usize::MAX);
-            let mut places = copies.iter().filter_map(|start| start.checked_add(at));
-            let chunk = places.find_map(|from| read_exact_at(src, from, step));
+            let chunk = copies
+                .iter()
+                .filter_map(|start| start.checked_add(at))
+                .find_map(|from| read_exact_at(src, from, step));
             if chunk.is_none() && !is_retry {
                 failed_until = end;
                 continue;

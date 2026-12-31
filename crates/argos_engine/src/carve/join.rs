@@ -356,16 +356,16 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         joins.sort_by(|a, b| b.evidence_gain.total_cmp(&a.evidence_gain));
 
         let mut joins = joins.into_iter();
-        let mut worth_taking = joins
+        let best = joins
             .by_ref()
-            .take_while(|join| join.evidence_gain >= MIN_JOIN_EVIDENCE);
-        let best = worth_taking.find_map(|join| {
-            let discontinuity = self.decoder.discontinuity_at(&join);
-            (discontinuity <= MAX_DISCONTINUITY).then_some(Join {
-                discontinuity,
-                ..join
-            })
-        });
+            .take_while(|join| join.evidence_gain >= MIN_JOIN_EVIDENCE)
+            .find_map(|join| {
+                let discontinuity = self.decoder.discontinuity_at(&join);
+                (discontinuity <= MAX_DISCONTINUITY).then_some(Join {
+                    discontinuity,
+                    ..join
+                })
+            });
         let Some(mut best) = best else {
             return Ok(None);
         };
@@ -405,8 +405,9 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         let plausible = trials.short_trials(proposals, contiguous.short, self.must_stop)?;
         let joins = plausible
             .iter()
-            .filter_map(|(proposal, score)| trials.long_trial(proposal, *score, contiguous));
-        Ok(joins.collect())
+            .filter_map(|(proposal, score)| trials.long_trial(proposal, *score, contiguous))
+            .collect();
+        Ok(joins)
     }
 
     fn propose(&self, cut: CutPoint, predictor: &Predictor<'_>) -> Vec<Proposal> {
@@ -438,9 +439,12 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         }
         self.unexplained_drops
             .retain(|drop| drop.mcu_index <= first);
-        let cuts = self.prefix.cuts.iter();
-        self.inner_cuts
-            .extend(cuts.take_while(|cut| cut.mcu_index() < first));
+        let cuts = self
+            .prefix
+            .cuts
+            .iter()
+            .take_while(|cut| cut.mcu_index() < first);
+        self.inner_cuts.extend(cuts);
         self.decoder.joins.push(join);
         self.read_last_piece();
         self.end_incomplete_at_discontinuity();

@@ -102,8 +102,11 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
         if self.monitor.must_stop() {
             return;
         }
-        let records = orphans.records.into_iter();
-        self.note_lost_files(records.map(|orphan| orphan.record.into_file(None, &mut folders)));
+        let records = orphans
+            .records
+            .into_iter()
+            .map(|orphan| orphan.record.into_file(None, &mut folders));
+        self.note_lost_files(records);
         let known: Spans = self.report.volumes.iter().filter_map(fat_range).collect();
         let is_known = |file: &KnownFile| file.source_object.is_some_and(|at| known.contains(at));
         self.note_lost_files(listed.into_iter().filter(|file| !is_known(file)));
@@ -233,11 +236,14 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
         for kind in [FsKind::Fat32, FsKind::ExFat] {
             for votes in find_agreed_layouts(votes_of_clues(clues, kind, images)) {
                 let layout = votes[0].layout;
-                let ends = votes.iter().map(|vote| {
-                    let len = clues[vote.witness].size.unwrap_or(SECTOR);
-                    ByteRange::new(vote.location, len).end_saturating()
-                });
-                let end = ends.max().unwrap_or(layout.start);
+                let end = votes
+                    .iter()
+                    .map(|vote| {
+                        let len = clues[vote.witness].size.unwrap_or(SECTOR);
+                        ByteRange::new(vote.location, len).end_saturating()
+                    })
+                    .max()
+                    .unwrap_or(layout.start);
                 if !known.contains(&layout)
                     && let Some(fat) = Fat::from_layout(view, kind, layout, end)
                 {
@@ -431,10 +437,13 @@ fn volumes_without_header<V: Read + Seek>(
 
 fn mark_current(volumes: &mut [LocatedVolume], partitions: &[ByteRange]) {
     for partition in partitions {
-        let at_start = volumes.iter_mut().filter(|located| {
-            located.volume.range.start == partition.start && located.has_primary_header()
-        });
-        if let Some(located) = at_start.min_by_key(|located| located.header) {
+        let at_start = volumes
+            .iter_mut()
+            .filter(|located| {
+                located.volume.range.start == partition.start && located.has_primary_header()
+            })
+            .min_by_key(|located| located.header);
+        if let Some(located) = at_start {
             located.volume.origin = Origin::Current;
         }
     }
@@ -489,8 +498,12 @@ impl<V: Read + Seek> FileRecovery<'_, '_, V> {
         } else {
             located.in_use = files.in_use;
         }
-        let known = files.existing.iter().chain(&files.deleted);
-        let last_used = known.filter_map(|file| file.timestamps.created).max();
+        let last_used = files
+            .existing
+            .iter()
+            .chain(&files.deleted)
+            .filter_map(|file| file.timestamps.created)
+            .max();
         let cluster = located.volume.allocation_bytes;
         let in_use = &located.in_use;
         self.add_files(files.deleted, cluster, LossReason::Deleted { in_use });
@@ -911,8 +924,10 @@ impl OrphanRecords {
                 .is_some_and(|first| signatures.contains(first.start))
         };
         let may_be_picture = |record: &FileRecord| {
-            let mut candidates = candidates.iter();
-            record.has_media_name() || candidates.any(|layout| begins_with_image(record, layout))
+            record.has_media_name()
+                || candidates
+                    .iter()
+                    .any(|layout| begins_with_image(record, layout))
         };
 
         let mut orphans = Self::default();
@@ -1066,13 +1081,16 @@ impl OrphanRecords {
             start,
             cluster_bytes,
         } = votes[0].layout;
-        let ends = votes.iter().map(|vote| {
-            let OrphanRecord { record, region } = &self.records[vote.witness];
-            let file = ByteRange::new(vote.location, record.size());
-            let records = self.regions[*region].range;
-            file.end_saturating().max(records.end_saturating())
-        });
-        let len = ends.max().map_or(0, |end| end.get() - start.get());
+        let len = votes
+            .iter()
+            .map(|vote| {
+                let OrphanRecord { record, region } = &self.records[vote.witness];
+                let file = ByteRange::new(vote.location, record.size());
+                let records = self.regions[*region].range;
+                file.end_saturating().max(records.end_saturating())
+            })
+            .max()
+            .map_or(0, |end| end.get() - start.get());
         Volume::residual(FsKind::Ntfs, start, len, cluster_bytes)
     }
 }

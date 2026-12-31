@@ -85,9 +85,12 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
     ) -> Result<Spans, ScanError> {
         let Monitor { control, progress } = self.monitor;
         let stops_before = control.stops_requested();
-        let lengths = findings.iter().map(|merged| merged.finding.length());
+        let total = findings
+            .iter()
+            .map(|merged| merged.finding.length())
+            .fold(0, u64::saturating_add);
         let bound = StageBound::Work {
-            total: lengths.fold(0, u64::saturating_add),
+            total,
             unit: Unit::Bytes,
         };
         let stage = self.monitor.start(Stage::Report, bound);
@@ -145,8 +148,11 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
         let in_use = self.in_use.runs().map(&mut claim).sum();
 
         let unowned = |runs: &[ByteRange], min_length: u64| -> u64 {
-            let gaps = runs.iter().flat_map(|&run| owned.gaps_in(run));
-            gaps.map(length).filter(|len| *len >= min_length).sum()
+            runs.iter()
+                .flat_map(|&run| owned.gaps_in(run))
+                .map(length)
+                .filter(|len| *len >= min_length)
+                .sum()
         };
         let blank = unowned(&block_map.blank, 1);
         let orphaned_jpeg = unowned(&block_map.jpeg, BLOCK_BYTES as u64)

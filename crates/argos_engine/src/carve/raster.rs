@@ -68,9 +68,12 @@ pub fn dimensions(format: Format, bytes: &[u8]) -> Option<FrameSize> {
 
 pub(crate) fn rows_held(format: Format, image: &PixelImage) -> u32 {
     let row_bytes = image.width() as usize * PixelImage::BYTES_PER_PIXEL;
-    let rows = image.rgba().chunks_exact(row_bytes);
-    let held = rows.take_while(|row| format != Format::Jpeg || row[3] == u8::MAX);
-    u32::try_from(held.count()).unwrap_or(image.height())
+    let held = image
+        .rgba()
+        .chunks_exact(row_bytes)
+        .take_while(|row| format != Format::Jpeg || row[3] == u8::MAX)
+        .count();
+    u32::try_from(held).unwrap_or(image.height())
 }
 
 pub(super) fn decode_ycbcr(bytes: &[u8]) -> Option<(FrameSize, Vec<u8>)> {
@@ -275,8 +278,10 @@ impl Raster {
     fn column_explanation_loss(&self, rows: Range<usize>, column: usize) -> f64 {
         let explained = |x: usize| self.explained_by_column_before(rows.clone(), column, x);
         let edge = self.mcu_width;
-        let nearby = [edge - 2, edge - 1, edge + 1, edge + 2].into_iter();
-        explanation_loss(explained(edge), nearby.map(explained), WINDOW_ROWS)
+        let nearby = [edge - 2, edge - 1, edge + 1, edge + 2]
+            .into_iter()
+            .map(explained);
+        explanation_loss(explained(edge), nearby, WINDOW_ROWS)
     }
 
     fn explained_by_column_before(&self, rows: Range<usize>, column: usize, x: usize) -> f64 {

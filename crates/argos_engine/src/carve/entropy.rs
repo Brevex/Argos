@@ -398,13 +398,14 @@ impl JpegHeader {
     }
 
     pub(super) fn dynamic_range_used(&self, dc_ranges: &[DcRanges]) -> f64 {
-        let used = self
-            .components
+        self.components
             .iter()
             .enumerate()
             .map(|(index, component)| {
-                let ranges = dc_ranges.iter().map(|mcu| mcu[index]);
-                let widest = ranges.reduce(|all, own| (all.0.min(own.0), all.1.max(own.1)));
+                let widest = dc_ranges
+                    .iter()
+                    .map(|mcu| mcu[index])
+                    .reduce(|all, own| (all.0.min(own.0), all.1.max(own.1)));
                 let (least, most) = widest.unwrap_or_default();
                 let [least, most, limit] = [least, most, component.dc_limit].map(f64::from);
                 if self.restart_interval > 0 {
@@ -412,8 +413,8 @@ impl JpegHeader {
                 } else {
                     (most - least) / (2.0 * limit)
                 }
-            });
-        used.fold(0.0, f64::max)
+            })
+            .fold(0.0, f64::max)
     }
 
     pub(super) fn encode_flat_mcu(
@@ -1205,26 +1206,31 @@ impl Frame {
         if width == 0 || height == 0 || !(1..=MAX_COMPONENTS).contains(&count) {
             return None;
         }
-        let declared = declared.as_chunks().0.get(..count)?.iter();
-        let components = declared.map(|&[id, sampling, quantizer]| {
-            let factors = [sampling >> 4, sampling & 0x0F].map(u16::from);
-            let are_valid = factors
-                .iter()
-                .all(|factor| SAMPLING_FACTORS.contains(factor));
-            let [blocks_across, blocks_down] = if count == 1 { [1, 1] } else { factors };
-            let quantizer = usize::from(quantizer);
-            (are_valid && quantizer < MAX_TABLES).then_some(FrameComponent {
-                id,
-                blocks_across,
-                blocks_down,
-                quantizer,
+        let components = declared
+            .as_chunks()
+            .0
+            .get(..count)?
+            .iter()
+            .map(|&[id, sampling, quantizer]| {
+                let factors = [sampling >> 4, sampling & 0x0F].map(u16::from);
+                let are_valid = factors
+                    .iter()
+                    .all(|factor| SAMPLING_FACTORS.contains(factor));
+                let [blocks_across, blocks_down] = if count == 1 { [1, 1] } else { factors };
+                let quantizer = usize::from(quantizer);
+                (are_valid && quantizer < MAX_TABLES).then_some(FrameComponent {
+                    id,
+                    blocks_across,
+                    blocks_down,
+                    quantizer,
+                })
             })
-        });
+            .collect::<Option<_>>()?;
         Some(Self {
             precision,
             width,
             height,
-            components: components.collect::<Option<_>>()?,
+            components,
         })
     }
 
@@ -1241,18 +1247,24 @@ impl Frame {
         if !(1..=self.components.len()).contains(&count) {
             return None;
         }
-        let selected = selected.as_chunks().0.get(..count)?.iter();
-        let components = selected.map(|&[id, tables]| {
-            let [dc_table, ac_table] = [tables >> 4, tables & 0x0F].map(usize::from);
-            let mut declared = self.components.iter();
-            let component = *declared.find(|component| component.id == id)?;
-            (dc_table.max(ac_table) < MAX_TABLES).then_some(SelectedComponent {
-                component,
-                dc_table,
-                ac_table,
+        selected
+            .as_chunks()
+            .0
+            .get(..count)?
+            .iter()
+            .map(|&[id, tables]| {
+                let [dc_table, ac_table] = [tables >> 4, tables & 0x0F].map(usize::from);
+                let component = *self
+                    .components
+                    .iter()
+                    .find(|component| component.id == id)?;
+                (dc_table.max(ac_table) < MAX_TABLES).then_some(SelectedComponent {
+                    component,
+                    dc_table,
+                    ac_table,
+                })
             })
-        });
-        components.collect()
+            .collect()
     }
 
     fn dc_limit(&self, quantizer: i32) -> i32 {
@@ -1318,19 +1330,23 @@ impl HuffmanTable {
     }
 
     fn fill_lut(&mut self, counts: &[u8; MAX_CODE_BITS]) {
-        let codes = (1..).zip(counts);
-        let lengths = codes.flat_map(|(length, &count)| iter::repeat_n(length, count.into()));
+        let lengths = (1..)
+            .zip(counts)
+            .flat_map(|(length, &count)| iter::repeat_n(length, count.into()));
         let mut unfilled = self.lut.iter_mut();
         for (length, &symbol) in lengths.zip(&self.symbols[..self.symbol_count]) {
             let entry = u16::from_be_bytes([length, symbol]);
-            let prefixes = unfilled.by_ref().take(LUT_SIZE >> length);
-            prefixes.for_each(|slot| *slot = entry);
+            unfilled
+                .by_ref()
+                .take(LUT_SIZE >> length)
+                .for_each(|slot| *slot = entry);
         }
     }
 
     fn code_of(&self, symbol: u8) -> Option<(u32, u32)> {
-        let mut symbols = self.symbols[..self.symbol_count].iter();
-        let index = symbols.position(|value| *value == symbol)?;
+        let index = self.symbols[..self.symbol_count]
+            .iter()
+            .position(|value| *value == symbol)?;
         (1..=MAX_CODE_BITS).find_map(|length| {
             let offset = index.checked_sub(self.first_symbol_index[length])?;
             let code = self.min_code[length] + i32::try_from(offset).ok()?;
@@ -1347,8 +1363,7 @@ impl HuffmanTable {
             return Some((category, difference));
         }
         let sign = if difference < 0 { -1 } else { 1 };
-        let mut smaller = (1..=MAX_DC_CATEGORY.min(category)).rev();
-        if let Some(category) = smaller.find(has_code) {
+        if let Some(category) = (1..=MAX_DC_CATEGORY.min(category)).rev().find(has_code) {
             return Some((category, sign * ((1 << category) - 1)));
         }
         let category = (category..=MAX_DC_CATEGORY).find(has_code)?;
@@ -1464,10 +1479,13 @@ impl Block<'_> {
         )]
         let added: RowWeights =
             std::array::from_fn(|index| self.coefficients[index] as f32 * weights[index]);
-        let pairs = added.as_chunks().0.iter();
-        let (even, odd) = pairs.fold((0.0, 0.0), |(even, odd), [one, other]| {
-            (even + one, odd + other)
-        });
+        let (even, odd) = added
+            .as_chunks()
+            .0
+            .iter()
+            .fold((0.0, 0.0), |(even, odd), [one, other]| {
+                (even + one, odd + other)
+            });
         [even + odd, even - odd]
     }
 

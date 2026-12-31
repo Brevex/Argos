@@ -190,10 +190,10 @@ impl Ext4 {
         let deleted = self.read_deleted_files(src, &journal, &tables, &mut entries_left);
         let relevant = match origin {
             Origin::Current => Spans::from_iter([self.volume().range]),
-            Origin::Residual => {
-                let extents = deleted.iter().flat_map(|file| file.extents.iter().copied());
-                extents.collect()
-            }
+            Origin::Residual => deleted
+                .iter()
+                .flat_map(|file| file.extents.iter().copied())
+                .collect(),
         };
         Files {
             in_use: self.read_space_in_use(src, &journal, &tables, &relevant),
@@ -1093,8 +1093,10 @@ impl Journal {
 
     fn lifetime(&self, version: BlockVersion) -> Range<u32> {
         let (_, newer) = self.split_after(version.block, version.transaction);
-        let next = newer.first().filter(|copy| copy.block == version.block);
-        let replaced = next.map_or(CURRENT, |copy| copy.transaction);
+        let replaced = newer
+            .first()
+            .filter(|copy| copy.block == version.block)
+            .map_or(CURRENT, |copy| copy.transaction);
         let ends_before = |run: &Range<u32>| run.end <= version.transaction;
         let run = self.unbroken_runs.partition_point(ends_before);
         let run = self.unbroken_runs.get(run).or(self.unbroken_runs.last());
@@ -1106,16 +1108,19 @@ impl Journal {
         &self,
         locate: impl Fn(u64) -> Option<ByteOffset>,
     ) -> Vec<BlockVersion> {
-        let of_one_block = self.copies.chunk_by(|one, next| one.block == next.block);
-        let current = of_one_block.filter_map(|copies| {
-            let block = copies.first()?.block;
-            Some(BlockVersion {
-                block,
-                transaction: CURRENT,
-                at: self.current_offset(block, &locate)?,
+        let mut versions: Vec<BlockVersion> = self
+            .copies
+            .chunk_by(|one, next| one.block == next.block)
+            .filter_map(|copies| {
+                let block = copies.first()?.block;
+                Some(BlockVersion {
+                    block,
+                    transaction: CURRENT,
+                    at: self.current_offset(block, &locate)?,
+                })
             })
-        });
-        let mut versions: Vec<BlockVersion> = current.chain(self.copies.iter().copied()).collect();
+            .chain(self.copies.iter().copied())
+            .collect();
         versions.sort_by_key(|version| (Reverse(version.transaction), version.at));
         versions
     }
@@ -1184,8 +1189,8 @@ fn tagged_blocks(descriptor: &[u8], features: u32) -> Vec<u64> {
     while let Some((tag, after)) = rest.split_at_checked(tag_bytes)
         && let (Some(low), Some(flags)) = (u32_be(tag, 0), u32_be(tag, 4))
     {
-        let high = u32_be(tag, 8).filter(|_| has(JBD2_64BIT));
-        blocks.push(join_halves(low, high.unwrap_or(0)));
+        let high = u32_be(tag, 8).filter(|_| has(JBD2_64BIT)).unwrap_or(0);
+        blocks.push(join_halves(low, high));
         if flags & JBD2_FLAG_LAST_TAG != 0 {
             break;
         }

@@ -85,8 +85,10 @@ fn u64_ioctl(file: &File, request: libc::c_ulong) -> io::Result<u64> {
 }
 
 pub(crate) fn list() -> Vec<DeviceInfo> {
-    let nodes = fs::read_dir("/dev").into_iter().flatten().flatten();
-    nodes
+    fs::read_dir("/dev")
+        .into_iter()
+        .flatten()
+        .flatten()
         .filter(|node| !node.file_name().to_string_lossy().starts_with('r'))
         .filter_map(|node| {
             let path = node.path();

@@ -275,10 +275,11 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
                 break;
             };
             let mcus = |part: usize| parts[part].data.mcus.len();
-            let before = discontinuous
+            let removed = discontinuous
                 .checked_sub(1)
-                .filter(|before| discontinuous >= uncounted || mcus(*before) < mcus(discontinuous));
-            parts.remove(before.unwrap_or(discontinuous));
+                .filter(|before| discontinuous >= uncounted || mcus(*before) < mcus(discontinuous))
+                .unwrap_or(discontinuous);
+            parts.remove(removed);
         }
         known.parts.append(&mut parts);
     }
@@ -295,8 +296,11 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
             let raster = raster.as_ref();
             raster.is_none_or(|raster| raster.discontinuity(part) > MAX_DISCONTINUITY)
         };
-        let next_gaps = missing.iter().skip(1).map(|gap| gap.start);
-        let part_ends = next_gaps.chain([self.photograph.mcu_count()]);
+        let part_ends = missing
+            .iter()
+            .skip(1)
+            .map(|gap| gap.start)
+            .chain([self.photograph.mcu_count()]);
         missing
             .iter()
             .zip(part_ends)
@@ -342,17 +346,18 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         let max_mcus = u32::try_from(missing.saturating_sub(1)).unwrap_or(u32::MAX);
         let deviation_of = |image_end: &ImageEnd<'_>| {
             let place = |share: u32| image_end.last_mcus(max_mcus / PLACES * share);
-            let deviations = (1..=PLACES).filter_map(|share| {
-                let (start, mcus) = place(share);
-                let (next, fewer) = place(share - 1);
-                let between = mcus.checked_sub(fewer).filter(|mcus| *mcus > 0)?;
-                let bytes = usize::try_from(next.checked_sub(start)?).ok()?;
-                let rate = to_f32(bytes) / to_f32(to_usize(between));
-                let missing = missing.checked_sub(to_usize(mcus))?;
-                let is_behind = start >= gap.offset;
-                is_behind.then(|| gap.log_excess(start, missing, rate).abs())
-            });
-            deviations.fold(f32::MAX, f32::min)
+            (1..=PLACES)
+                .filter_map(|share| {
+                    let (start, mcus) = place(share);
+                    let (next, fewer) = place(share - 1);
+                    let between = mcus.checked_sub(fewer).filter(|mcus| *mcus > 0)?;
+                    let bytes = usize::try_from(next.checked_sub(start)?).ok()?;
+                    let rate = to_f32(bytes) / to_f32(to_usize(between));
+                    let missing = missing.checked_sub(to_usize(mcus))?;
+                    let is_behind = start >= gap.offset;
+                    is_behind.then(|| gap.log_excess(start, missing, rate).abs())
+                })
+                .fold(f32::MAX, f32::min)
         };
         let range = gap.offset..self.max_photograph_end(gap);
         let mut likely: Vec<(f32, ImageEnd<'a>)> = self
@@ -473,15 +478,15 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         let header_bytes = known.header_bytes(photograph)?;
         let raster = tail.render_alone(header_bytes, photograph.header(), first_mcu, dc_values)?;
         let boundaries = PieceBoundary::find_all(photograph, tail, &raster, mcu_count)?;
-        let evidence = boundaries.iter().map(|boundary| {
-            shown.evidence_of_last(boundary.mcus_behind)
-                + WINDOW_ALLOWANCE * to_f32(boundary.mcus_behind / WINDOW_MCUS)
-                + boundary.discontinuity / PICTURE_EVIDENCE_DIVISOR
-        });
-        let most = evidence
+        let (best, _) = boundaries
+            .iter()
+            .map(|boundary| {
+                shown.evidence_of_last(boundary.mcus_behind)
+                    + WINDOW_ALLOWANCE * to_f32(boundary.mcus_behind / WINDOW_MCUS)
+                    + boundary.discontinuity / PICTURE_EVIDENCE_DIVISOR
+            })
             .enumerate()
-            .max_by(|(_, one), (_, other)| one.total_cmp(other));
-        let (best, _) = most?;
+            .max_by(|(_, one), (_, other)| one.total_cmp(other))?;
         if best > 0 && PieceBoundary::is_seamless(&boundaries, best) {
             return None;
         }
@@ -706,14 +711,15 @@ impl KnownParts {
                     resume_point: part.resume_point(extent)?,
                     mcus: u32::try_from(part.data.mcus.len()).ok()?,
                 })
-            });
+            })
+            .collect::<Option<_>>()?;
         Some(Rebuilt {
             first_piece_len: self.first_piece_len,
             gap_len: first_part
                 .data
                 .start()
                 .saturating_sub(self.first_gap.offset),
-            parts: parts.collect::<Option<_>>()?,
+            parts,
         })
     }
 }
@@ -935,11 +941,13 @@ impl BottomEdge<'_> {
             .collect();
         steps.sort_by(|(one, ..), (other, ..)| other.total_cmp(one));
         let (&(most, evidence, step), others) = steps.split_first()?;
-        let further = (mcus_per_row..2 * mcus_per_row).filter(is_near);
+        let further = (mcus_per_row..2 * mcus_per_row)
+            .filter(is_near)
+            .map(by_bytes);
         let second = others
             .iter()
             .map(|(all, ..)| *all)
-            .chain(further.map(by_bytes))
+            .chain(further)
             .fold(f32::MIN, f32::max);
         (evidence >= MIN_EVIDENCE && most >= second + MIN_MARGIN).then_some(step)
     }
@@ -1052,26 +1060,30 @@ impl PieceChain {
     }
 
     fn place(self, header: &JpegHeader, offset: PictureOffset) -> Vec<PlacedPart> {
-        let pieces = self.pieces.into_iter();
-        let parts =
-            pieces.filter_map(|chained| chained.piece.place(header, offset + chained.offset));
-        parts.collect()
+        self.pieces
+            .into_iter()
+            .filter_map(|chained| chained.piece.place(header, offset + chained.offset))
+            .collect()
     }
 
     fn column_score(&self, first_mcu: usize, mcus_per_row: usize) -> f32 {
-        let scores = self.pieces.iter().map(|ChainedPiece { piece, offset }| {
-            piece.column_scores[(first_mcu + offset.mcus) % mcus_per_row]
-        });
-        scores.sum()
+        self.pieces
+            .iter()
+            .map(|ChainedPiece { piece, offset }| {
+                piece.column_scores[(first_mcu + offset.mcus) % mcus_per_row]
+            })
+            .sum()
     }
 
     fn thumbnail_evidence(&self, predictor: &Predictor<'_>, first_mcu: usize) -> Option<f32> {
-        let evidence = self.pieces.iter().map(|ChainedPiece { piece, offset }| {
-            let samples = &piece.data.mcus.samples;
-            let shown = predictor.match_from_end(samples, first_mcu + offset.mcus)?;
-            Some(shown.evidence)
-        });
-        evidence.sum()
+        self.pieces
+            .iter()
+            .map(|ChainedPiece { piece, offset }| {
+                let samples = &piece.data.mcus.samples;
+                let shown = predictor.match_from_end(samples, first_mcu + offset.mcus)?;
+                Some(shown.evidence)
+            })
+            .sum()
     }
 }
 
@@ -1136,21 +1148,24 @@ impl<'a> MiddleSearch<'a> {
         if chains.is_empty() {
             return Vec::new();
         }
-        let views = predictors
+        let Some((_, map, placements)) = predictors
             .iter()
-            .filter_map(|predictor| self.placements(predictor, &chains));
-        let Some((_, map, placements)) =
-            views.max_by(|(one, ..), (other, ..)| one.total_cmp(other))
+            .filter_map(|predictor| self.placements(predictor, &chains))
+            .max_by(|(one, ..), (other, ..)| one.total_cmp(other))
         else {
             return Vec::new();
         };
         let layout = self.most_likely_layout(&map, &placements);
-        let parts = chains.into_iter().zip(layout).filter_map(|(chain, place)| {
-            let (first_mcu, alignment) = place?;
-            let offset = self.offset_by_thumbnail(&map, alignment, &chain, first_mcu)?;
-            Some(chain.place(self.photograph.header(), offset))
-        });
-        parts.flatten().collect()
+        chains
+            .into_iter()
+            .zip(layout)
+            .filter_map(|(chain, place)| {
+                let (first_mcu, alignment) = place?;
+                let offset = self.offset_by_thumbnail(&map, alignment, &chain, first_mcu)?;
+                Some(chain.place(self.photograph.header(), offset))
+            })
+            .flatten()
+            .collect()
     }
 
     fn placements<'c>(
@@ -1159,17 +1174,19 @@ impl<'a> MiddleSearch<'a> {
         chains: &'c [PieceChain],
     ) -> Option<(f32, PredictionMap, Vec<ChainPlacements<'c>>)> {
         let placements_in = |map: &PredictionMap| -> Vec<ChainPlacements<'c>> {
-            let placements = chains.iter().map(|chain| {
-                let (evidence, all) = self
-                    .find_placements(predictor, map, chain)
-                    .unwrap_or_default();
-                ChainPlacements {
-                    chain,
-                    evidence,
-                    all,
-                }
-            });
-            placements.collect()
+            chains
+                .iter()
+                .map(|chain| {
+                    let (evidence, all) = self
+                        .find_placements(predictor, map, chain)
+                        .unwrap_or_default();
+                    ChainPlacements {
+                        chain,
+                        evidence,
+                        all,
+                    }
+                })
+                .collect()
         };
         let mut map = predictor.prediction_map()?;
         let mut placements = placements_in(&map);
@@ -1315,8 +1332,9 @@ impl<'a> MiddleSearch<'a> {
             .clone()
             .take(mcus_per_row)
             .filter(|first_mcu| {
-                let mut rows = (*first_mcu..possible.end).step_by(mcus_per_row);
-                rows.any(|first_mcu| self.can_begin_at(chain, first_mcu))
+                (*first_mcu..possible.end)
+                    .step_by(mcus_per_row)
+                    .any(|first_mcu| self.can_begin_at(chain, first_mcu))
             })
             .map(|first_mcu| {
                 let fit = best_fits[first_mcu % mcus_per_row];
@@ -1347,18 +1365,23 @@ impl<'a> MiddleSearch<'a> {
                 self.evidence_bands(map, &piece.window_levels, first_mcu, rows.len())
             })
             .collect();
-        let placements = rows.enumerate().filter_map(|(row, first_mcu)| {
-            if !self.can_begin_at(chain, first_mcu) {
-                return None;
-            }
-            let bands = bands.iter().map(|rows| Some(rows.get(row)?.as_slice()));
-            Some(Placement {
-                first_mcu,
-                column_score: chain.column_score(first_mcu, mcus_per_row),
-                bands: bands.collect::<Option<Vec<_>>>()?.concat(),
+        rows.enumerate()
+            .filter_map(|(row, first_mcu)| {
+                if !self.can_begin_at(chain, first_mcu) {
+                    return None;
+                }
+                let bands = bands
+                    .iter()
+                    .map(|rows| Some(rows.get(row)?.as_slice()))
+                    .collect::<Option<Vec<_>>>()?
+                    .concat();
+                Some(Placement {
+                    first_mcu,
+                    column_score: chain.column_score(first_mcu, mcus_per_row),
+                    bands,
+                })
             })
-        });
-        placements.collect()
+            .collect()
     }
 
     fn can_begin_at(&self, chain: &PieceChain, first_mcu: usize) -> bool {
@@ -1440,20 +1463,21 @@ impl<'a> MiddleSearch<'a> {
             .map(|layout| (layout.evidence - highest).exp())
             .collect();
         let half = likelihoods.iter().sum::<f32>() / 2.0;
-        let places = (0..chains.len()).map(|chain| {
-            let mut places: BTreeMap<usize, (f32, ThumbnailAlignment)> = BTreeMap::new();
-            for (likelihood, layout) in likelihoods.iter().zip(&layouts) {
-                if let Some(first_mcu) = layout.first_mcus[chain] {
-                    let place = places.entry(first_mcu).or_insert((0.0, layout.alignment));
-                    place.0 += likelihood;
+        (0..chains.len())
+            .map(|chain| {
+                let mut places: BTreeMap<usize, (f32, ThumbnailAlignment)> = BTreeMap::new();
+                for (likelihood, layout) in likelihoods.iter().zip(&layouts) {
+                    if let Some(first_mcu) = layout.first_mcus[chain] {
+                        let place = places.entry(first_mcu).or_insert((0.0, layout.alignment));
+                        place.0 += likelihood;
+                    }
                 }
-            }
-            places
-                .into_iter()
-                .find(|(_, (likelihood, _))| *likelihood > half)
-                .map(|(first_mcu, (_, alignment))| (first_mcu, alignment))
-        });
-        places.collect()
+                places
+                    .into_iter()
+                    .find(|(_, (likelihood, _))| *likelihood > half)
+                    .map(|(first_mcu, (_, alignment))| (first_mcu, alignment))
+            })
+            .collect()
     }
 
     fn lay_out(
@@ -1561,13 +1585,17 @@ impl Placement {
     }
 
     fn best_evidence(&self) -> f32 {
-        let by_shift = (0..ROW_SHIFTS).map(|shift| self.evidence_at(shift));
-        self.column_score + by_shift.fold(f32::MIN, f32::max)
+        let highest = (0..ROW_SHIFTS)
+            .map(|shift| self.evidence_at(shift))
+            .fold(f32::MIN, f32::max);
+        self.column_score + highest
     }
 
     fn evidence_at(&self, shift: usize) -> f32 {
-        let evidence = self.bands.iter().map(|band| band.evidence_by_shift[shift]);
-        evidence.sum()
+        self.bands
+            .iter()
+            .map(|band| band.evidence_by_shift[shift])
+            .sum()
     }
 }
 
@@ -1599,15 +1627,17 @@ impl ThumbnailAlignment {
     }
 
     fn evidence(self, bands: &[RowBand]) -> f32 {
-        let evidence = bands.iter().map(|band| {
-            let row = self.row_shift_at(band.vertical_position) + to_f32(MAX_ROW_SHIFT);
-            let nearest = floor_to_usize(row.round()).clamp(1, ROW_SHIFTS - 2);
-            let off = row - to_f32(nearest);
-            let here = band.evidence_by_shift[nearest];
-            let above = band.evidence_by_shift[nearest - 1] - here;
-            let below = band.evidence_by_shift[nearest + 1] - here;
-            here + 0.5 * off * (below - above) + 0.5 * off * off * (above + below)
-        });
-        evidence.sum()
+        bands
+            .iter()
+            .map(|band| {
+                let row = self.row_shift_at(band.vertical_position) + to_f32(MAX_ROW_SHIFT);
+                let nearest = floor_to_usize(row.round()).clamp(1, ROW_SHIFTS - 2);
+                let off = row - to_f32(nearest);
+                let here = band.evidence_by_shift[nearest];
+                let above = band.evidence_by_shift[nearest - 1] - here;
+                let below = band.evidence_by_shift[nearest + 1] - here;
+                here + 0.5 * off * (below - above) + 0.5 * off * off * (above + below)
+            })
+            .sum()
     }
 }

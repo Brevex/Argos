@@ -76,8 +76,11 @@ pub(super) fn read_marker_code<R: Read + Seek>(
 fn read_payload_len<R: Read + Seek>(
     bytes: &mut ByteReader<'_, R>,
 ) -> Result<Option<u16>, MediumError> {
-    let field = bytes.read_array()?.map(u16::from_be_bytes);
-    Ok(field.and_then(|len| len.checked_sub(2)))
+    let len = bytes
+        .read_array()?
+        .map(u16::from_be_bytes)
+        .and_then(|len| len.checked_sub(2));
+    Ok(len)
 }
 
 pub(super) fn skip_segment<R: Read + Seek>(
@@ -245,8 +248,11 @@ pub fn appended_images<R: Read + Seek>(
     let payload = &mut scratch.payload;
     let listed = find_in_tiff(&mut bytes, payload, &IMAGE_INDEX, |tiff, tiff_at| {
         let index_at = tiff_at - start.get();
-        let places = exif::appended_images(tiff)?.into_iter();
-        Some(places.map(|place| index_at + u64::from(place)).collect())
+        let places = exif::appended_images(tiff)?
+            .into_iter()
+            .map(|place| index_at + u64::from(place))
+            .collect();
+        Some(places)
     })?;
     Ok(listed.unwrap_or_default())
 }
@@ -372,8 +378,9 @@ pub mod exif {
             .0
             .iter()
             .filter_map(|row| tiff.first_u32(&row[IMAGE_PLACE_AT..]))
-            .filter(|place| *place > 0);
-        Some(places.collect())
+            .filter(|place| *place > 0)
+            .collect();
+        Some(places)
     }
 
     #[must_use]

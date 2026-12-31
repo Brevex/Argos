@@ -181,8 +181,10 @@ impl Ntfs {
                 continue;
             };
             let records = volume.count_sampled_records(src);
-            let mut others = best_of_each_format.iter_mut();
-            match others.find(|(_, other)| volume.shares_format_with(other)) {
+            let same_format = best_of_each_format
+                .iter_mut()
+                .find(|(_, other)| volume.shares_format_with(other));
+            match same_format {
                 Some(best) if best.0 < records => *best = (records, volume),
                 None if records > 0 => best_of_each_format.push((records, volume)),
                 _ => {}
@@ -317,20 +319,21 @@ impl Ntfs {
         let cluster_bytes = mft
             .cluster_bytes()
             .or_else(|| mirror.as_ref()?.cluster_bytes())?;
-        let layouts = [mft_cluster, mirror_cluster]
+        let volumes = [mft_cluster, mirror_cluster]
             .into_iter()
-            .filter_map(|cluster| Layout::with_cluster_at(cluster, cluster_bytes, at));
-        let volumes = layouts.map(|layout| Self {
-            layout,
-            len: 0,
-            record_bytes,
-            mft_cluster,
-            mirror_cluster,
-            mft_extents: Vec::new(),
-            formatted: mft.timestamps.created,
-            creation_times: Vec::new(),
-        });
-        Some(volumes.collect())
+            .filter_map(|cluster| Layout::with_cluster_at(cluster, cluster_bytes, at))
+            .map(|layout| Self {
+                layout,
+                len: 0,
+                record_bytes,
+                mft_cluster,
+                mirror_cluster,
+                mft_extents: Vec::new(),
+                formatted: mft.timestamps.created,
+                creation_times: Vec::new(),
+            })
+            .collect();
+        Some(volumes)
     }
 
     fn with_table<R: Read + Seek>(mut self, src: &mut R) -> Option<Self> {
@@ -403,11 +406,12 @@ impl Ntfs {
             Some(Content::Clusters(stream)) => stream.cluster_range.end,
             _ => 0,
         };
-        let table_ends = self
+        let table_len = self
             .mft_extents
             .iter()
-            .map(|extent| extent.end_saturating());
-        let table_len = table_ends.max().map_or(0, |end| end.get() - start.get());
+            .map(|extent| extent.end_saturating())
+            .max()
+            .map_or(0, |end| end.get() - start.get());
         clusters.saturating_mul(cluster_bytes).max(table_len)
     }
 
@@ -916,8 +920,9 @@ impl FileRecord {
         let stream = self.stream().filter(|_| !is_table);
         let runs = stream
             .into_iter()
-            .flat_map(move |stream| stream.located_runs(layout, stream.initialized_bytes));
-        iter::once(record).chain(runs.map(|(_, run)| run))
+            .flat_map(move |stream| stream.located_runs(layout, stream.initialized_bytes))
+            .map(|(_, run)| run);
+        iter::once(record).chain(runs)
     }
 
     fn parent(&self) -> Option<ParentRef> {
@@ -949,8 +954,10 @@ impl FileRecord {
 
 fn stated_record_number(record: &[u8], sequence_at: usize) -> u64 {
     let states_number = sequence_at > RECORD_NUMBER_AT;
-    let number = u32_le(record, RECORD_NUMBER_AT).filter(|_| states_number);
-    number.unwrap_or(0).into()
+    u32_le(record, RECORD_NUMBER_AT)
+        .filter(|_| states_number)
+        .unwrap_or(0)
+        .into()
 }
 
 fn verify_fixups(record: &[u8]) -> Option<(usize, usize)> {
@@ -1074,8 +1081,9 @@ fn records_holding(list: &[u8], stream: &str) -> Vec<u64> {
 fn is_utf16_at(raw: &[u8], at: usize, chars: u8, name: &str) -> bool {
     let units = raw.get(at..).unwrap_or_default();
     units.get(..2 * usize::from(chars)).is_some_and(|units| {
-        let name = name.encode_utf16().flat_map(u16::to_le_bytes);
-        name.eq(units.iter().copied())
+        name.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .eq(units.iter().copied())
     })
 }
 

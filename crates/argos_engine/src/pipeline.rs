@@ -211,16 +211,25 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
     fn validate(&mut self, candidates: &[Candidate]) -> HashMap<ByteOffset, ByteRange> {
         let bound = StageBound::items(candidates.len());
         let stage = self.monitor.start(Stage::Validation, bound);
-        let recovered = self.findings.iter().filter(|finding| finding.is_whole());
+        let recovered = self
+            .findings
+            .iter()
+            .filter(|finding| finding.is_whole())
+            .map(Finding::start)
+            .collect();
         let context = ValidationContext {
             medium_end: self.range.end_saturating().get(),
-            recovered: recovered.map(Finding::start).collect(),
+            recovered,
             unreadable: &self.unreadable(),
             volumes: &self.report.volumes,
             min_long_side: self.config.min_long_side,
         };
-        let views = self.medium.views.iter_mut();
-        let mut workers: Vec<_> = views.map(|view| Validator::new(view, &context)).collect();
+        let mut workers: Vec<_> = self
+            .medium
+            .views
+            .iter_mut()
+            .map(|view| Validator::new(view, &context))
+            .collect();
         for_each_parallel(candidates, &mut workers, &stage, |worker, _, candidate| {
             worker.validate(*candidate);
             stage.step();
@@ -242,8 +251,10 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
         stage.finish(all.findings.len() as u64);
         self.findings.extend(all.findings);
         self.report_decoded_prefixes(&others);
-        let discontinuous = all.discontinuous.into_iter();
-        discontinuous.map(|image| (image.start, image)).collect()
+        all.discontinuous
+            .into_iter()
+            .map(|image| (image.start, image))
+            .collect()
     }
 }
 
@@ -527,8 +538,12 @@ fn cut_at_damage(finding: &mut Finding, unreadable: &Spans) -> bool {
     let left = finding.extents.len();
     let is_left =
         |point: &ResumePoint| usize::try_from(point.extent).is_ok_and(|extent| extent < left);
-    let points = finding.resume_points.iter().copied();
-    finding.resume_points = points.filter(is_left).collect();
+    finding.resume_points = finding
+        .resume_points
+        .iter()
+        .copied()
+        .filter(is_left)
+        .collect();
     if finding.resume_points.is_empty() {
         finding.confidence = Confidence::PartialOrThumbnail;
     }

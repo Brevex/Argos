@@ -71,8 +71,10 @@ struct ReassemblyOutcome {
 impl<V: Read + Seek + Send> Scan<'_, V> {
     pub(super) fn resume_from_manifest(&mut self, earlier: Manifest) -> ReassemblyInput {
         let images = || {
-            let images = earlier.artifacts.iter();
-            images.map(|image| (image.format, image.confidence, &*image.extents))
+            earlier
+                .artifacts
+                .iter()
+                .map(|image| (image.format, image.confidence, &*image.extents))
         };
         let begun = starts_of(&earlier.fragmentation);
         let input = ReassemblyInput {
@@ -146,8 +148,9 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
     }
 
     fn recovered_images(&self) -> impl Iterator<Item = RecoveredImage<'_>> {
-        let images = self.findings.iter();
-        images.map(|image| (image.format, image.confidence, &*image.extents))
+        self.findings
+            .iter()
+            .map(|image| (image.format, image.confidence, &*image.extents))
     }
 
     fn known_bytes(&self, broken: &[BrokenImage]) -> Spans {
@@ -247,8 +250,11 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
                 .filter_map(|start| discontinuous.get(start));
             let of_whole_images = outcome.whole.iter().flat_map(|image| &image.extents);
             let claimed: Spans = of_whole_images.chain(contiguous).copied().collect();
-            let unclaimed = leftovers.iter().flat_map(|&run| claimed.gaps_in(run));
-            *leftovers = unclaimed.map(ByteRange::from).collect();
+            *leftovers = leftovers
+                .iter()
+                .flat_map(|&run| claimed.gaps_in(run))
+                .map(ByteRange::from)
+                .collect();
         }
         self.findings.extend(outcome.whole);
         self.findings.extend(outcome.partial);
@@ -336,12 +342,13 @@ fn locate_leftovers(block_map: &BlockMap, taken: &Spans) -> Vec<ByteRange> {
         }
     }
     let mut end = 0;
-    let widened = pieces.into_iter().map(|piece| {
-        let start = piece.start.saturating_sub(BLOCK).max(end);
-        end = piece.end.saturating_add(BLOCK);
-        start..end
-    });
-    widened
+    pieces
+        .into_iter()
+        .map(|piece| {
+            let start = piece.start.saturating_sub(BLOCK).max(end);
+            end = piece.end.saturating_add(BLOCK);
+            start..end
+        })
         .flat_map(|piece| taken.gaps_in(piece))
         .map(ByteRange::from)
         .collect()
@@ -435,14 +442,17 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
         context: ReassemblyContext<'a>,
         outcome: &'a mut ReassemblyOutcome,
     ) -> Self {
-        let workers = views.iter_mut().map(|view| Worker {
-            context,
-            view: CachedView::new(view, context.unreadable),
-            scratch: Scratch::new(),
-        });
+        let workers = views
+            .iter_mut()
+            .map(|view| Worker {
+                context,
+                view: CachedView::new(view, context.unreadable),
+                scratch: Scratch::new(),
+            })
+            .collect();
         Self {
             context,
-            workers: workers.collect(),
+            workers,
             candidates: Vec::new(),
             outcome,
         }
@@ -535,11 +545,16 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
             .filter_map(|coding| Some((coding.donors.first()?.header(scratch)?, coding)))
             .collect();
         let index = self.read_index(&codings);
-        let photographs = codings.iter().enumerate().flat_map(|(coding, (_, group))| {
-            let candidates = group.photographs.iter();
-            candidates.map(move |&candidate| IndexedPhotograph { candidate, coding })
-        });
-        let mut photographs: Vec<IndexedPhotograph> = photographs.collect();
+        let mut photographs: Vec<IndexedPhotograph> = codings
+            .iter()
+            .enumerate()
+            .flat_map(|(coding, (_, group))| {
+                group
+                    .photographs
+                    .iter()
+                    .map(move |&candidate| IndexedPhotograph { candidate, coding })
+            })
+            .collect();
         sort_by_most_gain(&mut photographs, &self.candidates, |photograph| {
             photograph.candidate
         });
@@ -553,8 +568,8 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
 
         let context = self.context;
         let taken = &self.outcome.taken;
-        let leftovers = context.leftovers.iter();
-        let windows = plan_read_windows(leftovers.flat_map(|&run| taken.gaps_in(run)));
+        let leftovers = context.leftovers.iter().flat_map(|&run| taken.gaps_in(run));
+        let windows = plan_read_windows(leftovers);
         let mut index: Vec<DecodableRuns> =
             codings.iter().map(|_| DecodableRuns::default()).collect();
         let mut held_bytes = 0;
@@ -752,8 +767,9 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
         let orphans: Vec<(OrphanRun, &[HeaderDonor])> = by_key
             .values()
             .flat_map(|(runs, donors)| {
-                let orphans = runs.orphans(claimed).into_iter();
-                orphans.map(|orphan| (orphan, donors.as_slice()))
+                runs.orphans(claimed)
+                    .into_iter()
+                    .map(|orphan| (orphan, donors.as_slice()))
             })
             .collect();
         let context = self.context;
@@ -967,19 +983,26 @@ impl PhotographCandidate {
     }
 
     fn is_open_after(&self, claimed: &Spans) -> bool {
-        let mut continuations = self.assembly.possible_continuations.iter().flatten();
-        let has_changed = self
-            .assembly
+        let assembly = &self.assembly;
+        let has_lost_piece = assembly
             .extents
             .iter()
-            .any(|&extent| claimed.overlaps(extent))
-            || continuations.any(|place| claimed.contains(place.get()));
-        !self.is_settled && has_changed
+            .any(|&extent| claimed.overlaps(extent));
+        let has_lost_continuation = assembly
+            .possible_continuations
+            .iter()
+            .flatten()
+            .any(|place| claimed.contains(place.get()));
+        !self.is_settled && (has_lost_piece || has_lost_continuation)
     }
 
     fn shown_mcus(&self) -> f64 {
-        let parts = self.rebuilt.iter().flat_map(|rebuilt| &rebuilt.parts);
-        let behind: f64 = parts.map(|part| f64::from(part.mcus)).sum();
+        let behind: f64 = self
+            .rebuilt
+            .iter()
+            .flat_map(|rebuilt| &rebuilt.parts)
+            .map(|part| f64::from(part.mcus))
+            .sum();
         f64::from(self.assembly.mcus) + behind
     }
 
@@ -1192,8 +1215,10 @@ fn plan_regions(broken: &[BrokenImage], medium_len: u64) -> Vec<RegionPlan> {
     while let Some(header) = broken.get(first) {
         let start = header.start.get().saturating_sub(MAX_GAP_BYTES);
         let limit = start.saturating_add(REGION_BYTES).min(medium_len);
-        let reaches = broken[first..].iter().map(reach_of);
-        let within = reaches.take_while(|reach| *reach <= limit);
+        let within = broken[first..]
+            .iter()
+            .map(reach_of)
+            .take_while(|reach| *reach <= limit);
         let images = first..first + within.clone().count().max(1);
         first = images.end;
         let end = within.max().unwrap_or(limit);

@@ -131,12 +131,15 @@ pub(crate) fn total_len(extents: &[ByteRange]) -> u64 {
 
 pub(crate) fn truncate_extents(extents: &[ByteRange], len: u64) -> Vec<ByteRange> {
     let mut remaining = len;
-    let kept = extents.iter().map(|extent| {
-        let len = extent.len.min(remaining);
-        remaining -= len;
-        ByteRange::new(extent.start, len)
-    });
-    kept.filter(|extent| extent.len > 0).collect()
+    extents
+        .iter()
+        .map(|extent| {
+            let len = extent.len.min(remaining);
+            remaining -= len;
+            ByteRange::new(extent.start, len)
+        })
+        .filter(|extent| extent.len > 0)
+        .collect()
 }
 
 pub(crate) fn push_coalescing(runs: &mut Vec<ByteRange>, at: u64, len: u64) {
@@ -244,14 +247,18 @@ impl Spans {
         if self.contains(from) {
             return from;
         }
-        let mut behind = self.end_by_start.range(from..);
-        behind.next().map_or(u64::MAX, |(&start, _)| start)
+        self.end_by_start
+            .range(from..)
+            .next()
+            .map_or(u64::MAX, |(&start, _)| start)
     }
 
     #[must_use]
     pub fn next_uncovered(&self, from: u64) -> u64 {
-        let mut up_to = self.end_by_start.range(..=from);
-        up_to.next_back().map_or(from, |(_, &end)| end.max(from))
+        self.end_by_start
+            .range(..=from)
+            .next_back()
+            .map_or(from, |(_, &end)| end.max(from))
     }
 
     #[must_use]

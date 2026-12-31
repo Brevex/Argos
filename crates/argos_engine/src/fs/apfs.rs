@@ -332,7 +332,10 @@ impl Superblock {
         let checkpoint_start = u64::from(u32_le(raw, 136)?);
         let checkpoint_len = u64::from(u32_le(raw, 140)?);
         let last = (checkpoint_start + checkpoint_len).checked_sub(1)?;
-        let volume_ids = (0..MAX_VOLUMES).filter_map(|index| u64_le(raw, 184 + index * 8));
+        let volume_ids = (0..MAX_VOLUMES)
+            .filter_map(|index| u64_le(raw, 184 + index * 8))
+            .filter(|id| *id != 0)
+            .collect();
         Some(Self {
             transaction: object.transaction,
             uuid: array(raw, 72)?,
@@ -341,7 +344,7 @@ impl Superblock {
             checkpoint_blocks,
             own_block: checkpoint_area.checked_add(last % u64::from(checkpoint_blocks))?,
             object_map: u64_le(raw, 160)?,
-            volume_ids: volume_ids.filter(|id| *id != 0).collect(),
+            volume_ids,
         })
     }
 
@@ -506,8 +509,8 @@ impl Apfs {
         nodes: &mut MappedNodes,
     ) -> CurrentTrees {
         let mut trees = CurrentTrees::default();
-        let roots = mem::take(&mut nodes.roots).into_iter();
-        let mut level: BTreeSet<MappedObject> = roots
+        let mut level: BTreeSet<MappedObject> = mem::take(&mut nodes.roots)
+            .into_iter()
             .filter_map(|root| nodes.current.remove(&root))
             .collect();
         while !level.is_empty() {
@@ -553,10 +556,10 @@ impl CurrentTrees {
         if self.files.len() < MAX_ITEMS_IN_MEMORY {
             self.files.extend(named.iter().map(Inode::id));
         }
-        let of_named_files = leaf
+        let ranges = leaf
             .extents()
-            .filter(|extent| unnamed.iter().all(|inode| inode.stream != extent.stream));
-        let ranges = of_named_files.filter_map(|extent| extent.range_in(container));
+            .filter(|extent| unnamed.iter().all(|inode| inode.stream != extent.stream))
+            .filter_map(|extent| extent.range_in(container));
         self.in_use.extend(ranges);
         unnamed.is_empty()
     }
@@ -805,8 +808,8 @@ impl FileVersions {
             };
             keep_newest(&mut self.files, split.id, version, file);
         }
-        let files = self.files.into_values();
-        files
+        self.files
+            .into_values()
             .map(|(_, FileInFolder { file, parent })| KnownFile {
                 folder: folders.path(parent),
                 ..file

@@ -74,8 +74,9 @@ impl Detector {
             .jpeg_header
             .find_iter(window)
             .flat_map(|hit| [hit, hit + LAST_BYTE])
-            .filter(|&at| starts_with_jpeg(&window[at..]));
-        out.extend(jpeg_hits.map(|at| candidate(at, Format::Jpeg)));
+            .filter(|&at| starts_with_jpeg(&window[at..]))
+            .map(|at| candidate(at, Format::Jpeg));
+        out.extend(jpeg_hits);
         let png_hits = self.png_header.find_iter(window);
         out.extend(png_hits.map(|at| candidate(at, Format::Png)));
         out[known..].sort_unstable();
@@ -440,8 +441,8 @@ impl BlockMap {
         let start = start.get();
         let first = usize::try_from(start.wrapping_neg() % BLOCK_BYTES as u64).unwrap_or(0);
         let blocks = window.get(first..).unwrap_or_default().as_chunks().0;
-        let places = (start.saturating_add(first as u64)..).step_by(BLOCK_BYTES);
-        for (at, block) in places.zip(blocks) {
+        let offsets = (start.saturating_add(first as u64)..).step_by(BLOCK_BYTES);
+        for (at, block) in offsets.zip(blocks) {
             let (runs, unlisted) = if is_blank(block) {
                 (&mut self.blank, 0)
             } else if is_jpeg_data(block) {
@@ -511,10 +512,10 @@ fn count_escaped_ff(block: &[u8; BLOCK_BYTES]) -> u32 {
         .chunks(GROUP_BYTES)
         .zip(block[1..].chunks(GROUP_BYTES))
         .map(|(group, after)| {
-            let pairs = group.iter().zip(after);
-            u32::from(pairs.fold(0_u8, |count, (&byte, &next)| {
+            let escaped = group.iter().zip(after).fold(0_u8, |count, (&byte, &next)| {
                 count + u8::from(byte == 0xFF && next == 0)
-            }))
+            });
+            u32::from(escaped)
         })
         .sum()
 }
@@ -640,11 +641,12 @@ pub struct ClusterGrids {
 impl ClusterGrids {
     #[must_use]
     pub fn new(own: ClusterGrid, others: impl IntoIterator<Item = ClusterGrid>) -> Self {
-        let others = others.into_iter().chain([ClusterGrid::default()]);
-        Self {
-            own,
-            others: others.filter(|grid| *grid != own).collect(),
-        }
+        let others = others
+            .into_iter()
+            .chain([ClusterGrid::default()])
+            .filter(|grid| *grid != own)
+            .collect();
+        Self { own, others }
     }
 
     #[must_use]

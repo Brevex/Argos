@@ -384,8 +384,8 @@ impl RunReader {
         let half = index * ROW_HALVES / WINDOW_MCUS;
         open.top_row.dc[half] += top_row.dc.iter().sum::<f32>();
         open.top_row.above_dc[half] += top_row.above_dc.iter().sum::<f32>();
-        let colors = open.top_row.color_above_dc.iter_mut();
-        for (sum, color) in colors.zip(top_row.color_above_dc) {
+        let color_sums = &mut open.top_row.color_above_dc;
+        for (sum, color) in color_sums.iter_mut().zip(top_row.color_above_dc) {
             *sum += color;
         }
         if index + 1 == WINDOW_MCUS {
@@ -841,10 +841,10 @@ impl PlaceEstimate<'_> {
                 self.highest_evidence(first_expected, expected) - penalty
             })
             .fold(0.0, f32::max);
-        let by_count = self
-            .count_tolerance
-            .map(|tolerance| (expected.mcu_count / (2.0 * tolerance)).ln());
-        best + by_count.unwrap_or(0.0)
+        let by_count = self.count_tolerance.map_or(0.0, |tolerance| {
+            (expected.mcu_count / (2.0 * tolerance)).ln()
+        });
+        best + by_count
     }
 
     fn highest_evidence(&self, first_expected: usize, expected: &ExpectedMcus) -> f32 {
